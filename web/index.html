@@ -170,12 +170,15 @@
             <div class="seekbar-wrap">
               <input type="range" id="seekbar" class="seekbar" min="0" max="1000" value="0" step="1">
             </div>
-            <button class="ctrl-btn run-btn" id="btn-run-inference" title="Run AI Inference on This Video">
+            <button class="ctrl-btn run-btn live-active" id="btn-run-inference" title="Toggle Real-Time Concurrent AI Analysis">
               <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
                 <path d="M22 11.08V12a10 10 0 1 1-5.93-9.14"/>
                 <polyline points="22 4 12 14.01 9 11.01"/>
               </svg>
-              <span>Analyze</span>
+              <span id="btn-live-label">Live AI: ON</span>
+            </button>
+            <button class="ctrl-btn run-btn identify-btn" id="btn-identify" title="Face identification unlocks automatically when violence is detected" disabled>
+              <span>🔍 Identify Persons</span>
             </button>
           </div>
         </div>
@@ -234,7 +237,7 @@
               </div>
               <div class="verdict-label" id="verdict-label">No analysis yet</div>
               <div class="verdict-conf" id="verdict-conf"></div>
-              <div class="verdict-desc" id="verdict-desc">Click "Analyze" after selecting a video to run inference through the temporal classifier.</div>
+              <div class="verdict-desc" id="verdict-desc">Select a video from the library or upload one — real-time concurrent analysis runs automatically.</div>
             </div>
           </div>
         </div>
@@ -290,6 +293,49 @@
     </main>
   </div>
 
+  <!-- ─── Face Recognition Modal ─── -->
+  <div class="face-modal" id="face-modal" style="display:none;">
+    <div class="face-modal__backdrop" id="face-modal-backdrop"></div>
+    <div class="face-modal__card">
+      <div class="face-modal__header">
+        <span class="face-modal__title">
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+            <circle cx="12" cy="8" r="4"/><path d="M6 20v-2a6 6 0 0 1 12 0v2"/>
+            <path d="M22 11.08V12a10 10 0 1 1-5.93-9.14" opacity="0.4"/>
+          </svg>
+          BIOMETRIC SCAN
+        </span>
+        <button class="face-modal__close" id="face-modal-close" title="Close">✕</button>
+      </div>
+
+      <!-- Scanning animation (shown while loading) -->
+      <div class="scan-animation" id="scan-animation">
+        <div class="scan-rings">
+          <div class="scan-ring ring-1"></div>
+          <div class="scan-ring ring-2"></div>
+          <div class="scan-ring ring-3"></div>
+        </div>
+        <div class="scan-face-silhouette">
+          <svg width="80" height="80" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1">
+            <circle cx="12" cy="8" r="4"/><path d="M6 20v-2a6 6 0 0 1 12 0v2"/>
+          </svg>
+          <div class="scan-line"></div>
+        </div>
+        <div class="scan-label">SCANNING FACES…</div>
+        <div class="scan-sublabel">Analyzing biometric data</div>
+      </div>
+
+      <!-- Results grid (shown after loading) -->
+      <div class="face-results" id="face-results" style="display:none;">
+        <div class="face-results__summary" id="face-results-summary"></div>
+        <div class="face-grid" id="face-grid"></div>
+      </div>
+
+      <div class="face-error" id="face-error" style="display:none;"></div>
+    </div>
+  </div>
+
   <script src="app.js"></script>
+
 </body>
 </html>

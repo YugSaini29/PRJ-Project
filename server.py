@@ -1,7 +1,11 @@
 import os
 import sys
+import asyncio
 import subprocess
 import hashlib
+import threading
+import time
+from collections import OrderedDict
 from pathlib import Path
 from typing import Optional
 
@@ -22,10 +26,34 @@ import uvicorn
 import imageio_ffmpeg
 
 # Add project root to sys.path
-sys.path.insert(0, str(Path(__file__).resolve().parent))
+BASE_DIR = Path(__file__).resolve().parent
+sys.path.insert(0, str(BASE_DIR))
 
 from src.models.temporal_classifier import SurveillanceActionClassifier
 from src.data.transforms import get_video_transforms
+
+# --- Face recognition (optional — requires insightface + faiss-cpu) ----------
+_face_recognizer = None
+_FACE_DB_INDEX = BASE_DIR / "data" / "face_db" / "demo_index.faiss"
+_FACE_DB_META  = BASE_DIR / "data" / "face_db" / "demo_meta.json"
+
+def _get_face_recognizer():
+    """Lazy-load FaceRecognizer only when first needed."""
+    global _face_recognizer, _FACE_DB_INDEX, _FACE_DB_META
+    _FACE_DB_INDEX = BASE_DIR / "data" / "face_db" / "demo_index.faiss"
+    _FACE_DB_META  = BASE_DIR / "data" / "face_db" / "demo_meta.json"
+    if _face_recognizer is not None:
+        return _face_recognizer, None
+    if not _FACE_DB_INDEX.exists() or not _FACE_DB_META.exists():
+        return None, "Face database not built. Run tools/build_face_db.py"
+    try:
+        from src.identity.face_recognizer import FaceRecognizer
+        _face_recognizer = FaceRecognizer(_FACE_DB_INDEX, _FACE_DB_META)
+        return _face_recognizer, None
+    except ImportError as exc:
+        return None, f"Missing dependency: {exc}. Run: pip install insightface faiss-cpu onnxruntime"
+    except Exception as exc:
+        return None, f"Failed to load FaceRecognizer: {exc}"
 
 app = FastAPI(title="VisionGuard AI Surveillance Platform", version="2.0.0")
 
@@ -38,18 +66,23 @@ app.add_middleware(
 )
 
 # Base directories
-BASE_DIR = Path(__file__).resolve().parent
 WEB_DIR = BASE_DIR / "web"
 CHECKPOINTS_DIR = BASE_DIR / "checkpoints"
 MODEL_PATH = CHECKPOINTS_DIR / "best_model.pt"
 DATA_DIR = BASE_DIR / "data" / "SCVD" / "SCVD_converted" / "Test"
 CACHE_DIR = BASE_DIR / "web" / ".cache"
 CACHE_DIR.mkdir(parents=True, exist_ok=True)
+UPLOADS_DIR = CACHE_DIR / "uploads"
+UPLOADS_DIR.mkdir(parents=True, exist_ok=True)
 
-# Global model state
+# Global model state & concurrency locks
 device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
 model = None
 model_meta = {}
+_model_lock = threading.Lock()
+_frame_cache_lock = threading.Lock()
+_frame_cache: OrderedDict = OrderedDict()
+_MAX_CACHED_VIDEOS = 8
 
 
 def load_ai_model():
@@ -117,7 +150,123 @@ def transcode_to_h264(source_path: Path) -> Path:
     return mp4_path
 
 
-# ─── Helper: Run model inference on a video file ─────────────────────────────
+# ─── Helper: Path resolution & prediction formatting ──────────────────────────
+CLASSES = ["Normal", "Violence", "Weaponized"]
+
+
+def _resolve_video_path(path_str: str) -> Path:
+    """Resolve a /videos/... URL path to an existing file on disk."""
+    p = path_str.lstrip("/")
+    if p.startswith("videos/"):
+        p = p[len("videos/"):]
+
+    candidates = []
+    if p.startswith("uploads/"):
+        candidates.append((UPLOADS_DIR / p[len("uploads/"):], UPLOADS_DIR))
+    else:
+        candidates.append((BASE_DIR / p, BASE_DIR))
+        candidates.append((DATA_DIR / p, DATA_DIR))
+
+    for candidate, root in candidates:
+        resolved = candidate.resolve()
+        try:
+            resolved.relative_to(root.resolve())
+        except ValueError:
+            continue
+        if resolved.exists() and resolved.is_file():
+            return resolved
+
+    raise HTTPException(status_code=404, detail=f"Video not found: {path_str}")
+
+
+def _format_prediction(probs: np.ndarray, extra: Optional[dict] = None) -> dict:
+    """Format model probability vector into standard JSON response."""
+    top_idx = int(np.argmax(probs))
+    payload = {
+        "prediction": CLASSES[top_idx],
+        "confidence": float(probs[top_idx]),
+        "probabilities": {
+            "Normal": float(probs[0]),
+            "Violence": float(probs[1]),
+            "Weaponized": float(probs[2]),
+        },
+    }
+    if extra:
+        payload.update(extra)
+    return payload
+
+
+def _infer_frames(frames_rgb: list[np.ndarray], num_frames: int = 16) -> Optional[np.ndarray]:
+    """Run R(2+1)D-18 inference on a list of RGB frames (thread-safe)."""
+    if not frames_rgb:
+        return None
+    while len(frames_rgb) < num_frames:
+        frames_rgb.append(frames_rgb[-1])
+
+    stacked = np.stack(frames_rgb[:num_frames], axis=0)
+    tensor_uint8 = torch.from_numpy(stacked).permute(0, 3, 1, 2)
+    tensor_norm = transform(tensor_uint8)
+    tensor_input = tensor_norm.permute(1, 0, 2, 3).unsqueeze(0).to(device)
+
+    with _model_lock:
+        with torch.no_grad():
+            with torch.amp.autocast("cuda", enabled=(device.type == "cuda")):
+                probs = model.predict_proba(tensor_input)[0].cpu().numpy()
+    return probs
+
+
+def _get_cached_frames_112(video_path: Path):
+    """
+    Decode and cache 112x112 RGB frames for fast real-time sliding-window inference.
+    Returns (fps, total_frames, frames_list_or_None).
+    Clips longer than 1800 frames fall back to direct seeking to bound memory.
+    """
+    key = str(video_path.resolve())
+    with _frame_cache_lock:
+        if key in _frame_cache:
+            _frame_cache.move_to_end(key)
+            return _frame_cache[key]
+
+    cap = cv2.VideoCapture(str(video_path))
+    if not cap.isOpened():
+        return 30.0, 0, None
+
+    fps = cap.get(cv2.CAP_PROP_FPS)
+    if not fps or np.isnan(fps) or fps <= 0:
+        fps = 30.0
+    total_est = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
+
+    if total_est > 1800:
+        cap.release()
+        return fps, total_est, None
+
+    from torchvision.transforms import v2 as _v2
+
+    frames_112: list[np.ndarray] = []
+    while True:
+        ret, frame = cap.read()
+        if not ret:
+            break
+        rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
+        t_frame = torch.from_numpy(rgb).permute(2, 0, 1)
+        t_resized = _v2.functional.resize(t_frame, [112, 112], antialias=True)
+        frames_112.append(t_resized.permute(1, 2, 0).numpy())
+    cap.release()
+
+    if not frames_112:
+        return fps, 0, None
+
+    entry = (fps, len(frames_112), frames_112)
+    with _frame_cache_lock:
+        _frame_cache[key] = entry
+        _frame_cache.move_to_end(key)
+        while len(_frame_cache) > _MAX_CACHED_VIDEOS:
+            _frame_cache.popitem(last=False)
+
+    return entry
+
+
+# ─── Helper: Run model inference on a video file or sliding window ───────────
 def run_inference_on_file(video_path: str, num_frames: int = 16):
     """Sample num_frames uniformly from a video, run the model, return probabilities."""
     cap = cv2.VideoCapture(video_path)
@@ -132,26 +281,50 @@ def run_inference_on_file(video_path: str, num_frames: int = 16):
         cap.set(cv2.CAP_PROP_POS_FRAMES, int(idx))
         ret, frame = cap.read()
         if ret:
-            frame_rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
-            frames.append(frame_rgb)
+            frames.append(cv2.cvtColor(frame, cv2.COLOR_BGR2RGB))
     cap.release()
 
-    if len(frames) == 0:
-        return None
+    return _infer_frames(frames, num_frames=num_frames)
 
-    while len(frames) < num_frames:
-        frames.append(frames[-1].copy())
 
-    stacked = np.stack(frames[:num_frames], axis=0)  # (16, H, W, C)
-    tensor_uint8 = torch.from_numpy(stacked).permute(0, 3, 1, 2)  # (16, C, H, W)
-    tensor_norm = transform(tensor_uint8)
-    tensor_input = tensor_norm.permute(1, 0, 2, 3).unsqueeze(0).to(device)  # (1, C, 16, H, W)
+def run_inference_on_window(
+    video_path: Path,
+    timestamp_seconds: float,
+    window_seconds: float = 1.0,
+    num_frames: int = 16,
+):
+    """Run sliding-window inference centered around timestamp_seconds."""
+    fps, total_frames, cached_frames = _get_cached_frames_112(video_path)
+    if total_frames <= 0:
+        return None, 0.0, 0.0
 
-    with torch.no_grad():
-        with torch.amp.autocast("cuda", enabled=(device.type == "cuda")):
-            probs = model.predict_proba(tensor_input)[0].cpu().numpy()
+    win_frames = max(num_frames, int(round(fps * window_seconds)))
+    center = int(round(timestamp_seconds * fps))
+    center = max(0, min(center, total_frames - 1))
 
-    return probs
+    if total_frames <= win_frames:
+        start = 0
+        end = total_frames - 1
+    else:
+        start = max(0, min(center - win_frames // 2, total_frames - win_frames))
+        end = start + win_frames - 1
+
+    indices = np.linspace(start, end, num_frames, dtype=int)
+
+    if cached_frames is not None:
+        sampled = [cached_frames[int(i)] for i in indices]
+    else:
+        cap = cv2.VideoCapture(str(video_path))
+        sampled = []
+        for idx in indices:
+            cap.set(cv2.CAP_PROP_POS_FRAMES, int(idx))
+            ret, frame = cap.read()
+            if ret:
+                sampled.append(cv2.cvtColor(frame, cv2.COLOR_BGR2RGB))
+        cap.release()
+
+    probs = _infer_frames(sampled, num_frames=num_frames)
+    return probs, start / fps, end / fps
 
 
 # ─── Helper: Serve file with HTTP Range support ──────────────────────────────
@@ -296,14 +469,17 @@ async def serve_root_video(filename: str, request: Request):
 
 @app.api_route("/videos/{category}/{filename}", methods=["GET", "HEAD"])
 async def serve_dataset_video(category: str, filename: str, request: Request):
-    """Serve dataset test videos. AVI files are transcoded to MP4 on-the-fly (cached)."""
-    avi_path = DATA_DIR / category / filename
+    """Serve dataset test videos or uploaded videos. Transcodes to H.264 MP4 on-the-fly (cached)."""
+    if category == "uploads":
+        avi_path = UPLOADS_DIR / filename
+    else:
+        avi_path = DATA_DIR / category / filename
     if not avi_path.exists():
         raise HTTPException(status_code=404, detail=f"Video {category}/{filename} not found.")
 
     if avi_path.suffix.lower() in (".avi", ".mp4", ".mkv", ".mov"):
         try:
-            mp4_path = transcode_to_h264(avi_path)
+            mp4_path = await asyncio.to_thread(transcode_to_h264, avi_path)
             return serve_file_with_ranges(mp4_path, request, "video/mp4")
         except Exception as e:
             raise HTTPException(status_code=500, detail=f"Transcoding failed: {str(e)}")
@@ -311,93 +487,94 @@ async def serve_dataset_video(category: str, filename: str, request: Request):
         return serve_file_with_ranges(avi_path, request, "video/mp4")
 
 
+# ─── API: Upload video for concurrent real-time analysis & face ID ────────────
+
+@app.post("/api/upload_video")
+async def upload_video(file: UploadFile = File(...)):
+    """Save an uploaded video to disk and return its playable /videos/uploads/... URL."""
+    content = await file.read()
+    digest = hashlib.md5(content).hexdigest()[:10]
+    safe_name = Path(file.filename or "upload.mp4").name.replace(" ", "_")
+    saved_name = f"{digest}_{safe_name}"
+    saved_path = UPLOADS_DIR / saved_name
+    if not saved_path.exists():
+        saved_path.write_bytes(content)
+
+    # Pre-transcode in background/thread so browser playback works for AVI/MKV/FMP4 too
+    await asyncio.to_thread(transcode_to_h264, saved_path)
+    return {
+        "filename": file.filename or saved_name,
+        "url": f"/videos/uploads/{saved_name}",
+    }
+
+
+# ─── API: Real-time sliding-window inference at timestamp t ───────────────────
+
+@app.get("/api/predict_window")
+def predict_window(
+    path: str = Query(..., description="Video URL path like /videos/Violence/t_v001.avi"),
+    t: float = Query(0.0, description="Current playback timestamp in seconds"),
+    window: float = Query(1.0, description="Sliding window duration in seconds"),
+):
+    """Run real-time sliding-window inference centered at timestamp t."""
+    video_path = _resolve_video_path(path)
+    probs, win_start, win_end = run_inference_on_window(video_path, t, window_seconds=window)
+    if probs is None:
+        raise HTTPException(status_code=400, detail="Could not decode video frames.")
+    return _format_prediction(
+        probs,
+        extra={
+            "timestamp": round(t, 3),
+            "window_start": round(win_start, 3),
+            "window_end": round(win_end, 3),
+        },
+    )
+
+
 # ─── API: Run inference on an uploaded video ──────────────────────────────────
 
 @app.post("/api/predict_clip")
 async def predict_clip(file: UploadFile = File(...)):
     """Accepts an uploaded video file, samples 16 frames, and runs model prediction."""
-    temp_path = BASE_DIR / "temp_upload.mp4"
-    with open(temp_path, "wb") as f:
-        f.write(await file.read())
+    temp_path = BASE_DIR / f"temp_upload_{int(time.time() * 1000)}.mp4"
+    content = await file.read()
+    temp_path.write_bytes(content)
 
-    probs = run_inference_on_file(str(temp_path))
-
-    if temp_path.exists():
-        temp_path.unlink()
+    try:
+        probs = await asyncio.to_thread(run_inference_on_file, str(temp_path))
+    finally:
+        if temp_path.exists():
+            temp_path.unlink()
 
     if probs is None:
         raise HTTPException(status_code=400, detail="Could not decode video frames.")
-
-    classes = ["Normal", "Violence", "Weaponized"]
-    top_idx = int(np.argmax(probs))
-
-    return {
-        "prediction": classes[top_idx],
-        "confidence": float(probs[top_idx]),
-        "probabilities": {
-            "Normal": float(probs[0]),
-            "Violence": float(probs[1]),
-            "Weaponized": float(probs[2]),
-        },
-    }
+    return _format_prediction(probs)
 
 
 # ─── API: Run inference on a sample video by URL path ─────────────────────────
 
 @app.get("/api/predict_sample")
-async def predict_sample(path: str = Query(..., description="Video path like /videos/Normal/t_n001.avi")):
+def predict_sample(path: str = Query(..., description="Video path like /videos/Normal/t_n001.avi")):
     """Run the real model on one of the sample videos already on disk."""
-    # Parse the path to find the actual file
-    path = path.lstrip("/")
-    
-    if path.startswith("videos/"):
-        path = path[len("videos/"):]
-
-    # Check if it's a root-level file
-    video_path = BASE_DIR / path
-    if not video_path.exists():
-        # Try inside the dataset directory
-        video_path = DATA_DIR / path
-    if not video_path.exists():
-        raise HTTPException(status_code=404, detail=f"Video not found: {path}")
-
+    video_path = _resolve_video_path(path)
     probs = run_inference_on_file(str(video_path))
     if probs is None:
         raise HTTPException(status_code=400, detail="Could not decode video frames.")
-
-    classes = ["Normal", "Violence", "Weaponized"]
-    top_idx = int(np.argmax(probs))
-
-    return {
-        "prediction": classes[top_idx],
-        "confidence": float(probs[top_idx]),
-        "probabilities": {
-            "Normal": float(probs[0]),
-            "Violence": float(probs[1]),
-            "Weaponized": float(probs[2]),
-        },
-    }
+    return _format_prediction(probs)
 
 
 # ─── API: Batch predict on multiple videos (for demo gallery) ────────────────
 
 @app.post("/api/predict_batch")
-async def predict_batch(request: Request):
+def predict_batch(body: dict):
     """Run inference on a list of video paths. Returns predictions for each."""
-    body = await request.json()
     paths = body.get("paths", [])
     results = []
 
     for p in paths:
-        p_clean = p.lstrip("/")
-        if p_clean.startswith("videos/"):
-            p_clean = p_clean[len("videos/"):]
-
-        video_path = BASE_DIR / p_clean
-        if not video_path.exists():
-            video_path = DATA_DIR / p_clean
-
-        if not video_path.exists():
+        try:
+            video_path = _resolve_video_path(p)
+        except HTTPException:
             results.append({"path": p, "error": "not found"})
             continue
 
@@ -406,20 +583,127 @@ async def predict_batch(request: Request):
             results.append({"path": p, "error": "decode failed"})
             continue
 
-        classes = ["Normal", "Violence", "Weaponized"]
-        top_idx = int(np.argmax(probs))
-        results.append({
-            "path": p,
-            "prediction": classes[top_idx],
-            "confidence": float(probs[top_idx]),
-            "probabilities": {
-                "Normal": float(probs[0]),
-                "Violence": float(probs[1]),
-                "Weaponized": float(probs[2]),
-            },
-        })
+        results.append(_format_prediction(probs, extra={"path": p}))
 
     return {"results": results}
+
+
+# ─── API: Face Identification at a video timestamp ─────────────────────────
+
+def _identify_faces_sync(video_path: Path, timestamp: float) -> dict:
+    import base64
+
+    recognizer, err = _get_face_recognizer()
+    if recognizer is None:
+        return {"faces": [], "error": err}
+
+    cap = cv2.VideoCapture(str(video_path))
+    fps = cap.get(cv2.CAP_PROP_FPS) or 30.0
+    total_frames = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
+
+    center_frame = int(timestamp * fps)
+    half_window = int(fps * 0.5)
+    start_frame = max(0, center_frame - half_window)
+    end_frame = min(max(total_frames - 1, 0), center_frame + half_window)
+
+    sample_count = min(10, max(1, end_frame - start_frame + 1))
+    sample_indices = np.linspace(start_frame, end_frame, sample_count, dtype=int)
+
+    frames_bgr: list[tuple[int, np.ndarray]] = []
+    for idx in sample_indices:
+        cap.set(cv2.CAP_PROP_POS_FRAMES, int(idx))
+        ret, frame = cap.read()
+        if ret:
+            frames_bgr.append((int(idx), frame))
+    cap.release()
+
+    if not frames_bgr:
+        return {"faces": [], "error": "Could not read frames at the given timestamp."}
+
+    all_detections: list[dict] = []
+    for frame_idx, frame in frames_bgr:
+        results = recognizer.identify_faces_in_frame(frame)
+        for det in results:
+            det["_frame"] = frame
+            det["_frame_idx"] = frame_idx
+            all_detections.append(det)
+
+    def bbox_iou(a, b):
+        ax1, ay1, ax2, ay2 = a
+        bx1, by1, bx2, by2 = b
+        ix1, iy1 = max(ax1, bx1), max(ay1, by1)
+        ix2, iy2 = min(ax2, bx2), min(ay2, by2)
+        inter = max(0, ix2 - ix1) * max(0, iy2 - iy1)
+        if inter == 0:
+            return 0.0
+        area_a = (ax2 - ax1) * (ay2 - ay1)
+        area_b = (bx2 - bx1) * (by2 - by1)
+        return inter / (area_a + area_b - inter)
+
+    merged: list[dict] = []
+    used = [False] * len(all_detections)
+
+    for i, det in enumerate(all_detections):
+        if used[i]:
+            continue
+        group = [det]
+        used[i] = True
+        for j in range(i + 1, len(all_detections)):
+            if not used[j] and bbox_iou(det["bbox"], all_detections[j]["bbox"]) > 0.35:
+                group.append(all_detections[j])
+                used[j] = True
+
+        best = max(group, key=lambda d: d["confidence"] if d["matched"] else -1)
+        merged.append(best)
+
+    faces_out = []
+    for det in merged:
+        frame = det.pop("_frame")
+        det.pop("_frame_idx", None)
+
+        x1, y1, x2, y2 = det["bbox"]
+        h, w = frame.shape[:2]
+        pad = 10
+        cx1 = max(0, x1 - pad)
+        cy1 = max(0, y1 - pad)
+        cx2 = min(w, x2 + pad)
+        cy2 = min(h, y2 + pad)
+
+        crop = frame[cy1:cy2, cx1:cx2]
+        if crop.size > 0:
+            ret, buf = cv2.imencode(".jpg", crop, [int(cv2.IMWRITE_JPEG_QUALITY), 80])
+            face_b64 = base64.b64encode(buf.tobytes()).decode("utf-8") if ret else ""
+        else:
+            face_b64 = ""
+
+        faces_out.append({
+            "name":           det["name"],
+            "student_id":     det["student_id"],
+            "confidence":     det["confidence"],
+            "matched":        det["matched"],
+            "bbox":           det["bbox"],
+            "face_image_b64": face_b64,
+        })
+
+    return {"faces": faces_out}
+
+
+@app.post("/api/identify_faces")
+async def identify_faces(request: Request):
+    """
+    Identify persons visible at a specific timestamp in a video.
+
+    Body JSON: { "video_path": "/videos/Violence/t_v001.avi", "timestamp_seconds": 2.5 }
+
+    Returns: { "faces": [ {name, student_id, confidence, matched, bbox, face_image_b64} ] }
+    """
+    body = await request.json()
+    video_path_str: str = body.get("video_path", "")
+    timestamp: float = float(body.get("timestamp_seconds", 0.0))
+
+    video_path = _resolve_video_path(video_path_str)
+    result = await asyncio.to_thread(_identify_faces_sync, video_path, timestamp)
+    return JSONResponse(result)
 
 
 if __name__ == "__main__":

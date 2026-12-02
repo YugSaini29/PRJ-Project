@@ -1,7 +1,7 @@
 /**
  * VisionGuard AI — Demo Dashboard Client
- * Connects to the FastAPI server to run REAL model inference
- * on sample videos and user-uploaded clips.
+ * Runs real-time concurrent sliding-window inference while videos play,
+ * and supports scrubbing + biometric face identification when violence is detected.
  */
 
 // ─── State ───────────────────────────────────────────────────────────────────
@@ -15,6 +15,20 @@ const state = {
   inferenceLog: [],
   chartHistory: [],
   serverOnline: false,
+
+  // Real-time concurrent inference state
+  liveEnabled: true,
+  activeVideoToken: 0,
+  liveTimer: null,
+  liveAbortController: null,
+  liveInFlight: false,
+  probSmoothingBuffer: [],
+  lastLoggedPred: null,
+  lastLoggedAt: 0,
+
+  // E2: face recognition
+  lastPrediction: null,        // "Normal" | "Violence" | "Weaponized" | null
+  violenceDetectedInClip: false,
 };
 
 // ─── DOM References ──────────────────────────────────────────────────────────
@@ -38,7 +52,19 @@ const btnRestart = $("btn-restart");
 const timeCode = $("time-code");
 const seekbar = $("seekbar");
 const btnRunInference = $("btn-run-inference");
+const btnLiveLabel = $("btn-live-label");
 const btnFullscreen = $("btn-fullscreen");
+const btnIdentify = $("btn-identify");
+
+// Face Identification Modal
+const faceModal = $("face-modal");
+const faceModalBackdrop = $("face-modal-backdrop");
+const faceModalClose = $("face-modal-close");
+const scanAnimation = $("scan-animation");
+const faceResults = $("face-results");
+const faceResultsSummary = $("face-results-summary");
+const faceGrid = $("face-grid");
+const faceError = $("face-error");
 
 // Probability elements
 const fillNormal = $("fill-normal");
@@ -70,6 +96,49 @@ const kpiDevice = $("kpi-device");
 const serverPill = $("server-pill");
 const serverStatusText = $("server-status-text");
 const clockChip = $("clock-chip");
+
+// ─── Helpers: UI Button States ───────────────────────────────────────────────
+function setIdentifyButtonState(enabled) {
+  if (!btnIdentify) return;
+  btnIdentify.disabled = !enabled;
+  btnIdentify.classList.toggle("enabled", enabled);
+  btnIdentify.title = enabled
+    ? "Identify persons involved in this incident (scrub video if faces are hidden)"
+    : "Face identification unlocks automatically when violence is detected";
+}
+
+function setLiveButtonState(enabled) {
+  if (!btnRunInference) return;
+  btnRunInference.classList.toggle("live-active", enabled);
+  btnRunInference.classList.toggle("live-paused", !enabled);
+  if (btnLiveLabel) {
+    btnLiveLabel.textContent = enabled ? "Live AI: ON" : "Live AI: OFF";
+  }
+}
+
+function resetAnalysisDisplay() {
+  hudOverlay.style.display = "none";
+  alertFrame.classList.remove("active");
+  fillNormal.style.width = "0%";
+  fillViolence.style.width = "0%";
+  fillWeaponized.style.width = "0%";
+  pctNormal.textContent = "—";
+  pctViolence.textContent = "—";
+  pctWeaponized.textContent = "—";
+  probStatus.textContent = state.liveEnabled ? "Streaming…" : "Paused";
+  probStatus.className = state.liveEnabled ? "card-badge running" : "card-badge";
+  verdictLabel.textContent = state.liveEnabled ? "Analyzing stream…" : "Live AI paused";
+  verdictConf.textContent = "";
+  verdictDesc.textContent = state.liveEnabled
+    ? "Running concurrent sliding-window inference as the video plays."
+    : "Enable Live AI to resume real-time concurrent inference.";
+  state.lastPrediction = null;
+  state.violenceDetectedInClip = false;
+  state.probSmoothingBuffer = [];
+  state.lastLoggedPred = null;
+  state.lastLoggedAt = 0;
+  setIdentifyButtonState(false);
+}
 
 // ─── Clock ───────────────────────────────────────────────────────────────────
 function startClock() {
@@ -160,11 +229,17 @@ function renderVideoGrid() {
 
 // ─── Select & Play Video ─────────────────────────────────────────────────────
 function selectVideo(sample) {
+  stopLiveAnalysis();
+  state.activeVideoToken += 1;
   state.activeSample = sample;
   state.hasVideo = true;
+
   playerTitle.textContent = `${sample.filename} — ${sample.label}`;
   liveDot.classList.add("active");
   emptyState.style.display = "none";
+
+  resetAnalysisDisplay();
+  if (faceModal) faceModal.style.display = "none";
 
   video.muted = true;
   video.src = sample.url;
@@ -181,11 +256,12 @@ function selectVideo(sample) {
       updatePlayIcon();
     });
 
-  // Reset HUD
-  hudOverlay.style.display = "none";
-  alertFrame.classList.remove("active");
-
   renderVideoGrid();
+
+  // Start real-time concurrent analysis immediately
+  if (state.liveEnabled) {
+    startLiveAnalysisLoop();
+  }
 }
 
 function updatePlayIcon() {
@@ -197,9 +273,31 @@ function updatePlayIcon() {
 }
 
 // Keep play state in sync with the actual video element
-video.addEventListener("play", () => { state.isPlaying = true; updatePlayIcon(); });
-video.addEventListener("pause", () => { state.isPlaying = false; updatePlayIcon(); });
-video.addEventListener("ended", () => { state.isPlaying = false; updatePlayIcon(); });
+video.addEventListener("play", () => {
+  state.isPlaying = true;
+  updatePlayIcon();
+  if (state.liveEnabled && state.activeSample?.url && !state.liveInFlight) {
+    scheduleNextLiveStep(40);
+  }
+});
+
+video.addEventListener("pause", () => {
+  state.isPlaying = false;
+  updatePlayIcon();
+});
+
+video.addEventListener("ended", () => {
+  state.isPlaying = false;
+  updatePlayIcon();
+});
+
+video.addEventListener("seeked", () => {
+  if (!state.liveEnabled || !state.activeSample?.url) return;
+  // Clear smoothing buffer on manual scrub so HUD reflects the exact new position immediately
+  state.probSmoothingBuffer = [];
+  runSingleWindowInference(video.currentTime || 0, state.activeVideoToken, { isSeek: true });
+});
+
 video.addEventListener("error", (e) => {
   console.error("Video error:", e);
   state.isPlaying = false;
@@ -229,6 +327,7 @@ btnPlay.addEventListener("click", () => {
 
 btnRestart.addEventListener("click", () => {
   if (!state.hasVideo) return;
+  state.probSmoothingBuffer = [];
   video.currentTime = 0;
   video.play().catch((err) => console.warn("Play failed:", err.message));
 });
@@ -265,94 +364,160 @@ function updateTimeUI() {
   requestAnimationFrame(updateTimeUI);
 }
 
-// ─── Run Inference ───────────────────────────────────────────────────────────
-btnRunInference.addEventListener("click", () => runInference());
-
-async function runInference() {
-  if (!state.activeSample && !video.src) {
-    return;
+// ─── Real-Time Concurrent Inference Loop ─────────────────────────────────────
+function stopLiveAnalysis() {
+  if (state.liveTimer) {
+    clearTimeout(state.liveTimer);
+    state.liveTimer = null;
   }
-
-  if (!state.serverOnline) {
-    alert("Server is offline. Start the server with: python server.py");
-    return;
+  if (state.liveAbortController) {
+    state.liveAbortController.abort();
+    state.liveAbortController = null;
   }
+  state.liveInFlight = false;
+}
 
-  // Show loading
-  videoLoading.style.display = "flex";
-  probStatus.textContent = "Running…";
-  probStatus.className = "card-badge running";
-  btnRunInference.disabled = true;
-
-  try {
-    let data;
-
-    if (state.activeSample && state.activeSample.url) {
-      // Use the predict_sample endpoint for server-side files
-      const url = `/api/predict_sample?path=${encodeURIComponent(state.activeSample.url)}`;
-      const res = await fetch(url);
-      if (!res.ok) throw new Error(`Server error: ${res.status}`);
-      data = await res.json();
-    } else {
-      // Shouldn't reach here for server samples, but handle uploaded files
-      alert("No video selected.");
-      return;
+function scheduleNextLiveStep(delayMs = 300) {
+  if (state.liveTimer) {
+    clearTimeout(state.liveTimer);
+  }
+  const token = state.activeVideoToken;
+  state.liveTimer = setTimeout(() => {
+    if (token !== state.activeVideoToken || !state.liveEnabled) return;
+    if (!video.paused && !video.ended) {
+      runLiveLoopStep(token);
     }
+  }, delayMs);
+}
 
-    displayResults(data);
-    addToLog(data);
-    addToChart(data);
-  } catch (e) {
-    console.error("Inference failed:", e);
-    probStatus.textContent = "Error";
-    probStatus.className = "card-badge";
-    alert(`Inference failed: ${e.message}`);
-  } finally {
-    videoLoading.style.display = "none";
-    btnRunInference.disabled = false;
+function startLiveAnalysisLoop() {
+  stopLiveAnalysis();
+  const token = state.activeVideoToken;
+  runLiveLoopStep(token);
+}
+
+async function runLiveLoopStep(token) {
+  if (
+    token !== state.activeVideoToken ||
+    !state.liveEnabled ||
+    !state.serverOnline ||
+    !state.activeSample?.url
+  ) {
+    return;
+  }
+
+  await runSingleWindowInference(video.currentTime || 0, token, { isSeek: false });
+
+  if (token === state.activeVideoToken && state.liveEnabled && !video.paused && !video.ended) {
+    scheduleNextLiveStep(280);
   }
 }
 
-// Handle uploaded file inference
-async function runInferenceOnUpload(file) {
-  if (!state.serverOnline) {
-    alert("Server is offline. Start the server with: python server.py");
+async function runSingleWindowInference(timestampSec, token, { isSeek = false } = {}) {
+  if (
+    token !== state.activeVideoToken ||
+    !state.serverOnline ||
+    !state.activeSample?.url
+  ) {
     return;
   }
 
-  videoLoading.style.display = "flex";
-  probStatus.textContent = "Running…";
+  if (state.liveInFlight) {
+    if (isSeek && state.liveAbortController) {
+      state.liveAbortController.abort();
+    } else {
+      return;
+    }
+  }
+
+  const controller = new AbortController();
+  state.liveAbortController = controller;
+  state.liveInFlight = true;
+
+  probStatus.textContent = "Live • Running";
   probStatus.className = "card-badge running";
-  btnRunInference.disabled = true;
 
   try {
-    const formData = new FormData();
-    formData.append("file", file);
-
-    const res = await fetch("/api/predict_clip", {
-      method: "POST",
-      body: formData,
-    });
-
+    const url = `/api/predict_window?path=${encodeURIComponent(state.activeSample.url)}&t=${timestampSec.toFixed(3)}&window=1.0`;
+    const res = await fetch(url, { signal: controller.signal });
     if (!res.ok) throw new Error(`Server error: ${res.status}`);
     const data = await res.json();
 
-    displayResults(data);
-    addToLog(data, file.name);
-    addToChart(data);
+    if (token !== state.activeVideoToken) return;
+    applySmoothedWindowResult(data, timestampSec, { isSeek });
   } catch (e) {
-    console.error("Inference failed:", e);
+    if (e.name === "AbortError") return;
+    console.error("Live window inference failed:", e);
     probStatus.textContent = "Error";
     probStatus.className = "card-badge";
-    alert(`Inference failed: ${e.message}`);
   } finally {
-    videoLoading.style.display = "none";
-    btnRunInference.disabled = false;
+    if (state.liveAbortController === controller) {
+      state.liveAbortController = null;
+      state.liveInFlight = false;
+    }
   }
 }
 
+function applySmoothedWindowResult(rawData, timestampSec, { isSeek = false } = {}) {
+  const probs = rawData.probabilities;
+  const vec = [probs.Normal, probs.Violence, probs.Weaponized];
+
+  if (isSeek) {
+    state.probSmoothingBuffer = [vec];
+  } else {
+    state.probSmoothingBuffer.push(vec);
+    if (state.probSmoothingBuffer.length > 3) {
+      state.probSmoothingBuffer.shift();
+    }
+  }
+
+  const n = state.probSmoothingBuffer.length;
+  const avg = [0, 0, 0];
+  for (const v of state.probSmoothingBuffer) {
+    avg[0] += v[0] / n;
+    avg[1] += v[1] / n;
+    avg[2] += v[2] / n;
+  }
+
+  const classes = ["Normal", "Violence", "Weaponized"];
+  let topIdx = 0;
+  if (avg[1] > avg[topIdx]) topIdx = 1;
+  if (avg[2] > avg[topIdx]) topIdx = 2;
+
+  const smoothed = {
+    prediction: classes[topIdx],
+    confidence: avg[topIdx],
+    probabilities: {
+      Normal: avg[0],
+      Violence: avg[1],
+      Weaponized: avg[2],
+    },
+    timestampSec,
+  };
+
+  displayResults(smoothed, { isLive: true });
+  addToChart(smoothed);
+  maybeAddToLog(smoothed);
+}
+
+// Toggle Live AI button
+btnRunInference.addEventListener("click", () => {
+  state.liveEnabled = !state.liveEnabled;
+  setLiveButtonState(state.liveEnabled);
+
+  if (state.liveEnabled) {
+    if (state.activeSample?.url) {
+      startLiveAnalysisLoop();
+    }
+  } else {
+    stopLiveAnalysis();
+    probStatus.textContent = "Paused";
+    probStatus.className = "card-badge";
+  }
+});
+
 // ─── Display Results ─────────────────────────────────────────────────────────
-function displayResults(data) {
+function displayResults(data, { isLive = false } = {}) {
   const probs = data.probabilities;
   const pN = probs.Normal;
   const pV = probs.Violence;
@@ -365,7 +530,7 @@ function displayResults(data) {
   pctNormal.textContent = `${(pN * 100).toFixed(1)}%`;
   pctViolence.textContent = `${(pV * 100).toFixed(1)}%`;
   pctWeaponized.textContent = `${(pW * 100).toFixed(1)}%`;
-  probStatus.textContent = "Complete";
+  probStatus.textContent = isLive ? "LIVE" : "Complete";
   probStatus.className = "card-badge done";
 
   // Verdict
@@ -373,14 +538,15 @@ function displayResults(data) {
   const confidence = data.confidence;
   const type = prediction.toLowerCase() === "weaponized" ? "weaponized"
     : prediction.toLowerCase() === "violence" ? "violence"
-    : "normal";
+      : "normal";
+
+  state.lastPrediction = prediction;
 
   verdictLabel.textContent = prediction === "Normal" ? "Normal Activity"
     : prediction === "Violence" ? "Physical Violence / Fight"
-    : "Weaponized Violence";
+      : "Weaponized Violence";
   verdictConf.textContent = `${(confidence * 100).toFixed(1)}%`;
 
-  // Verdict icon
   const iconSVGs = {
     normal: `<svg width="28" height="28" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M22 11.08V12a10 10 0 1 1-5.93-9.14"/><polyline points="22 4 12 14.01 9 11.01"/></svg>`,
     violence: `<svg width="28" height="28" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polygon points="7.86 2 16.14 2 22 7.86 22 16.14 16.14 22 7.86 22 2 16.14 2 7.86 7.86 2"/><line x1="12" y1="8" x2="12" y2="12"/><line x1="12" y1="16" x2="12.01" y2="16"/></svg>`,
@@ -391,9 +557,9 @@ function displayResults(data) {
   verdictIcon.innerHTML = iconSVGs[type];
 
   const descs = {
-    normal: "The model classifies this clip as showing normal, non-violent activity.",
-    violence: "The model detects physical violence or a fight occurring in this clip.",
-    weaponized: "The model detects weaponized violence — a weapon is being used in the altercation.",
+    normal: "The model classifies this window as showing normal, non-violent activity.",
+    violence: "Physical violence detected — click Identify Persons or scrub to a clear face frame.",
+    weaponized: "Weaponized violence detected — click Identify Persons or scrub to a clear face frame.",
   };
   verdictDesc.textContent = descs[type];
 
@@ -403,15 +569,31 @@ function displayResults(data) {
   hudLabel.textContent = prediction.toUpperCase();
   hudConf.textContent = `${(confidence * 100).toFixed(1)}%`;
 
-  // Alert frame
+  // Alert frame & Face Identification button
   if (type === "violence" || type === "weaponized") {
     alertFrame.classList.add("active");
+    state.violenceDetectedInClip = true;
+    setIdentifyButtonState(true);
   } else {
     alertFrame.classList.remove("active");
+    // Keep Identify enabled if violence was detected earlier in this clip so operator can scrub back
+    setIdentifyButtonState(state.violenceDetectedInClip);
   }
 }
 
 // ─── Inference Log ───────────────────────────────────────────────────────────
+function maybeAddToLog(data) {
+  const now = Date.now();
+  const changed = state.lastLoggedPred !== data.prediction;
+  const alertRepeat = data.prediction !== "Normal" && now - state.lastLoggedAt > 3000;
+  if (!changed && !alertRepeat) return;
+
+  state.lastLoggedPred = data.prediction;
+  state.lastLoggedAt = now;
+  const tLabel = typeof data.timestampSec === "number" ? ` @ ${data.timestampSec.toFixed(1)}s` : "";
+  addToLog(data, `${state.activeSample?.filename || "Unknown"}${tLabel}`);
+}
+
 function addToLog(data, customFilename) {
   const filename = customFilename || state.activeSample?.filename || "Unknown";
   const entry = {
@@ -433,17 +615,14 @@ function renderLog() {
   }
 
   logEmpty.style.display = "none";
-  // Only add the newest entry at the top
   const entry = state.inferenceLog[0];
   const type = entry.prediction.toLowerCase() === "weaponized" ? "weaponized"
     : entry.prediction.toLowerCase() === "violence" ? "violence"
-    : "normal";
+      : "normal";
 
   const pN = entry.probabilities.Normal;
   const pV = entry.probabilities.Violence;
   const pW = entry.probabilities.Weaponized;
-
-  // Find the max probability for highlighting
   const maxKey = pN >= pV && pN >= pW ? "N" : pV >= pW ? "V" : "W";
 
   const el = document.createElement("div");
@@ -461,7 +640,6 @@ function renderLog() {
     </div>
   `;
 
-  // Insert at the top of the scroll area (after logEmpty)
   if (logScroll.children.length > 1) {
     logScroll.insertBefore(el, logScroll.children[1]);
   } else {
@@ -469,16 +647,13 @@ function renderLog() {
   }
 }
 
-// Clear log
 $("btn-clear-log").addEventListener("click", () => {
   state.inferenceLog = [];
-  // Remove all log entries but keep the empty state
   const entries = logScroll.querySelectorAll(".log-entry");
   entries.forEach((e) => e.remove());
   logEmpty.style.display = "flex";
 });
 
-// Export log
 $("btn-export").addEventListener("click", () => {
   if (state.inferenceLog.length === 0) return;
   const json = JSON.stringify(state.inferenceLog, null, 2);
@@ -509,7 +684,6 @@ function drawChart() {
 
   if (state.chartHistory.length < 2) return;
 
-  // Grid lines
   ctx.strokeStyle = "rgba(255, 255, 255, 0.04)";
   ctx.lineWidth = 1;
   ctx.beginPath();
@@ -519,7 +693,6 @@ function drawChart() {
   }
   ctx.stroke();
 
-  // Draw threshold line at 50%
   ctx.strokeStyle = "rgba(255, 255, 255, 0.08)";
   ctx.setLineDash([4, 4]);
   ctx.beginPath();
@@ -552,7 +725,6 @@ function drawChart() {
 
     ctx.stroke();
 
-    // Draw last point dot
     if (state.chartHistory.length > 0) {
       const lastIdx = state.chartHistory.length - 1;
       const lastVal = state.chartHistory[lastIdx][s.idx];
@@ -595,23 +767,30 @@ fileInput.addEventListener("change", (e) => {
   }
 });
 
-function handleUpload(file) {
-  const url = URL.createObjectURL(file);
+async function handleUpload(file) {
+  stopLiveAnalysis();
+  state.activeVideoToken += 1;
+  const token = state.activeVideoToken;
+
+  const blobUrl = URL.createObjectURL(file);
   state.hasVideo = true;
   state.activeSample = {
     id: `upload-${Date.now()}`,
     filename: file.name,
     label: "Uploaded",
     category: "upload",
-    url: null, // This is a local blob, no server path
-    _file: file, // Keep the file reference
+    url: null,
+    _file: file,
   };
 
   playerTitle.textContent = `Upload: ${file.name}`;
   liveDot.classList.add("active");
   emptyState.style.display = "none";
+  resetAnalysisDisplay();
+  if (faceModal) faceModal.style.display = "none";
 
-  video.src = url;
+  video.muted = true;
+  video.src = blobUrl;
   video.load();
   video.play().then(() => {
     state.isPlaying = true;
@@ -621,24 +800,36 @@ function handleUpload(file) {
     updatePlayIcon();
   });
 
-  hudOverlay.style.display = "none";
-  alertFrame.classList.remove("active");
   renderVideoGrid();
 
-  // Auto-run inference on uploaded file
-  runInferenceOnUpload(file);
-}
+  // Persist uploaded video on server so real-time sliding-window & face ID both work
+  if (!state.serverOnline) return;
+  probStatus.textContent = "Syncing…";
+  probStatus.className = "card-badge running";
 
-// Override inference button for uploads
-const originalRunInference = runInference;
-btnRunInference.removeEventListener("click", originalRunInference);
-btnRunInference.addEventListener("click", () => {
-  if (state.activeSample && state.activeSample._file) {
-    runInferenceOnUpload(state.activeSample._file);
-  } else {
-    runInference();
+  try {
+    const formData = new FormData();
+    formData.append("file", file);
+    const res = await fetch("/api/upload_video", {
+      method: "POST",
+      body: formData,
+    });
+    if (!res.ok) throw new Error(`Upload failed: HTTP ${res.status}`);
+    const data = await res.json();
+    if (token !== state.activeVideoToken) return;
+
+    state.activeSample.url = data.url;
+    if (state.liveEnabled) {
+      startLiveAnalysisLoop();
+    }
+  } catch (err) {
+    console.error("Upload sync failed:", err);
+    if (token === state.activeVideoToken) {
+      probStatus.textContent = "Error";
+      probStatus.className = "card-badge";
+    }
   }
-});
+}
 
 // ─── Category Tab Switching ──────────────────────────────────────────────────
 document.querySelectorAll(".cat-tab").forEach((tab) => {
@@ -654,10 +845,148 @@ document.querySelectorAll(".cat-tab").forEach((tab) => {
 window.addEventListener("DOMContentLoaded", async () => {
   startClock();
   requestAnimationFrame(updateTimeUI);
+  setLiveButtonState(state.liveEnabled);
+  setIdentifyButtonState(false);
 
   await checkServer();
   await loadSamples();
 
-  // Periodically re-check server status
   setInterval(checkServer, 15000);
 });
+
+// ─── Face Identification Flow ────────────────────────────────────────────────
+if (btnIdentify) {
+  btnIdentify.addEventListener("click", () => openFaceIdentification());
+}
+
+if (faceModalClose) {
+  faceModalClose.addEventListener("click", () => {
+    faceModal.style.display = "none";
+  });
+}
+
+if (faceModalBackdrop) {
+  faceModalBackdrop.addEventListener("click", () => {
+    faceModal.style.display = "none";
+  });
+}
+
+document.addEventListener("keydown", (e) => {
+  if (e.key === "Escape" && faceModal && faceModal.style.display !== "none") {
+    faceModal.style.display = "none";
+  }
+});
+
+async function openFaceIdentification() {
+  if (!state.activeSample || !state.activeSample.url) {
+    alert("Please wait for the video to finish loading before running face identification.");
+    return;
+  }
+
+  // Pause video at the current frame so operator can inspect
+  video.pause();
+  const currentSec = video.currentTime || 0;
+
+  // Open modal & start scanning animation
+  faceModal.style.display = "flex";
+  scanAnimation.style.display = "flex";
+  faceResults.style.display = "none";
+  faceError.style.display = "none";
+  faceGrid.innerHTML = "";
+
+  try {
+    const res = await fetch("/api/identify_faces", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        video_path: state.activeSample.url,
+        timestamp_seconds: currentSec,
+      }),
+    });
+
+    if (!res.ok) {
+      throw new Error(`Server returned HTTP ${res.status}`);
+    }
+
+    const data = await res.json();
+    if (data.error) {
+      scanAnimation.style.display = "none";
+      faceError.style.display = "block";
+      faceError.textContent = data.error;
+      return;
+    }
+
+    renderFaceResults(data.faces || [], currentSec);
+  } catch (err) {
+    console.error("Face identification error:", err);
+    scanAnimation.style.display = "none";
+    faceError.style.display = "block";
+    faceError.textContent = `Identification failed: ${err.message}`;
+  }
+}
+
+function renderFaceResults(faces, timestampSec) {
+  scanAnimation.style.display = "none";
+  faceResults.style.display = "block";
+  faceGrid.innerHTML = "";
+
+  const matchedCount = faces.filter((f) => f.matched).length;
+  const unknownCount = faces.length - matchedCount;
+
+  faceResultsSummary.innerHTML = `
+    <div style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:8px;">
+      <span>Scanned at <strong>${timestampSec.toFixed(1)}s</strong> • <strong>${faces.length}</strong> face(s) detected</span>
+      <span>
+        <span style="color:var(--green); font-weight:700;">${matchedCount} Matched</span> | 
+        <span style="color:var(--red); font-weight:700;">${unknownCount} Unidentified</span>
+      </span>
+    </div>
+  `;
+
+  if (faces.length === 0) {
+    faceGrid.innerHTML = `
+      <div style="grid-column: 1/-1; text-align:center; padding: 32px 16px; color: var(--text-2);">
+        <div style="font-size: 2rem; margin-bottom: 8px;">👤❓</div>
+        <div style="font-weight:700; margin-bottom: 6px; font-size: 0.95rem;">No Clear Faces Visible at ${timestampSec.toFixed(1)}s</div>
+        <p style="font-size:0.75rem; color:var(--text-3); max-width:440px; margin:0 auto 16px; line-height:1.5;">
+          During fights and altercations, people frequently turn away or move rapidly. Scrub the video timeline to a frame where the person's face is clearly visible, then re-scan.
+        </p>
+        <button class="ctrl-btn run-btn identify-btn enabled" style="display:inline-flex; margin:0 auto; padding:8px 16px;" onclick="openFaceIdentification()">
+          🔄 Re-Scan Current Video Frame
+        </button>
+      </div>
+    `;
+    return;
+  }
+
+  faces.forEach((face, idx) => {
+    const card = document.createElement("div");
+    card.className = `face-card ${face.matched ? "matched" : "unknown"}`;
+    card.style.animationDelay = `${idx * 0.08}s`;
+
+    const imgTag = face.face_image_b64
+      ? `<img src="data:image/jpeg;base64,${face.face_image_b64}" alt="${face.name}" />`
+      : `<div class="face-card__img-placeholder">NO FACE CROP</div>`;
+
+    const statusPill = face.matched
+      ? `<span class="face-badge matched-badge">MATCHED</span>`
+      : `<span class="face-badge unknown-badge">UNIDENTIFIED</span>`;
+
+    const confDisplay = face.confidence ? `${(face.confidence * 100).toFixed(1)}%` : "0.0%";
+
+    card.innerHTML = `
+      <div class="face-card__img-wrap">
+        ${imgTag}
+        <div class="face-card__scan"></div>
+        ${statusPill}
+      </div>
+      <div class="face-card__body">
+        <div class="face-card__name">${face.name}</div>
+        <div class="face-card__id">${face.student_id ? "ID: " + face.student_id : "UNREGISTERED"}</div>
+        <div class="face-card__conf">Confidence: <span>${confDisplay}</span></div>
+      </div>
+    `;
+
+    faceGrid.appendChild(card);
+  });
+}
