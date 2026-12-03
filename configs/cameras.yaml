@@ -1,0 +1,35 @@
+# VisionGuard E1 — Multi-CCTV Camera Configuration
+# Supports RTSP URLs, webcam indices (0, 1, ...), or local video file paths.
+
+cameras:
+  - id: CAM-01
+    name: "School Main Entrance"
+    source: data/SCVD/SCVD_converted/Test/Normal/t_n001_converted.avi
+    location: "Gate A — Main Entrance"
+    mode: demo
+    loop: true
+    category: Normal
+
+  - id: CAM-02
+    name: "Cafeteria West"
+    source: data/SCVD/SCVD_converted/Test/Violence/t_v001_converted.avi
+    location: "Cafeteria — West Wing"
+    mode: demo
+    loop: true
+    category: Violence
+
+  - id: CAM-03
+    name: "Parking Lot North"
+    source: data/SCVD/SCVD_converted/Test/Weaponized/t_w001_converted.avi
+    location: "North Lot — Exit"
+    mode: demo
+    loop: true
+    category: Weaponized
+
+  - id: CAM-04
+    name: "Hallway B2"
+    source: data/SCVD/SCVD_converted/Test/Normal/t_n002_converted.avi
+    location: "Academic Block B — Floor 2"
+    mode: demo
+    loop: true
+    category: Normal

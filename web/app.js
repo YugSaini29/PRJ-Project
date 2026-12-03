@@ -341,9 +341,9 @@ seekbar.addEventListener("input", (e) => {
 btnFullscreen.addEventListener("click", () => {
   const vp = $("video-viewport");
   if (!document.fullscreenElement) {
-    vp.requestFullscreen().catch(() => {});
+    vp.requestFullscreen().catch(() => { });
   } else {
-    document.exitFullscreen().catch(() => {});
+    document.exitFullscreen().catch(() => { });
   }
 });
 
@@ -819,6 +819,18 @@ async function handleUpload(file) {
     if (token !== state.activeVideoToken) return;
 
     state.activeSample.url = data.url;
+
+    // Browsers cannot play .avi/.mkv via local blob URLs; switch to server-transcoded H.264 stream
+    if (video.videoWidth === 0 || video.error || !file.name.toLowerCase().endsWith(".mp4")) {
+      URL.revokeObjectURL(blobUrl);
+      video.src = data.url;
+      video.load();
+      video.play().then(() => {
+        state.isPlaying = true;
+        updatePlayIcon();
+      }).catch(() => {});
+    }
+
     if (state.liveEnabled) {
       startLiveAnalysisLoop();
     }

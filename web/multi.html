@@ -1,0 +1,267 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>VisionGuard AI — Multi-CCTV Parallel Inference (E1)</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;500;700&family=Outfit:wght@300;400;500;600;700;800&display=swap" rel="stylesheet">
+  <link rel="stylesheet" href="multi.css">
+</head>
+<body>
+  <div class="app-shell">
+
+    <!-- ─── Top Navigation Bar ─── -->
+    <header class="top-bar">
+      <div class="top-bar__left">
+        <div class="logo-mark">
+          <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+            <rect x="2" y="3" width="8" height="7" rx="1"/>
+            <rect x="14" y="3" width="8" height="7" rx="1"/>
+            <rect x="2" y="14" width="8" height="7" rx="1"/>
+            <rect x="14" y="14" width="8" height="7" rx="1"/>
+          </svg>
+        </div>
+        <div class="logo-text">
+          <h1>VisionGuard AI</h1>
+          <span>E1 · Multi-CCTV Parallel Inference</span>
+        </div>
+
+        <nav class="nav-links">
+          <a href="/" class="nav-link">Single-Cam Demo</a>
+          <a href="/multi" class="nav-link active">Multi-CCTV Grid</a>
+        </nav>
+      </div>
+
+      <div class="top-bar__center">
+        <div class="kpi-chip">
+          <span class="kpi-label">Active Feeds</span>
+          <span class="kpi-value accent" id="kpi-active">0</span>
+        </div>
+        <div class="kpi-chip">
+          <span class="kpi-label">Batch Size</span>
+          <span class="kpi-value" id="kpi-batch">0</span>
+        </div>
+        <div class="kpi-chip">
+          <span class="kpi-label">Batch Latency</span>
+          <span class="kpi-value" id="kpi-latency">0 ms</span>
+        </div>
+        <div class="kpi-chip">
+          <span class="kpi-label">Inferences</span>
+          <span class="kpi-value" id="kpi-inferences">0</span>
+        </div>
+        <div class="kpi-chip">
+          <span class="kpi-label">Alerts</span>
+          <span class="kpi-value danger" id="kpi-alerts">0</span>
+        </div>
+        <div class="kpi-chip">
+          <span class="kpi-label">Device</span>
+          <span class="kpi-value" id="kpi-device">—</span>
+        </div>
+      </div>
+
+      <div class="top-bar__right">
+        <div class="ws-pill" id="ws-pill">
+          <span class="ws-dot"></span>
+          <span id="ws-status-text">Connecting…</span>
+        </div>
+      </div>
+    </header>
+
+    <!-- ─── Mode & Grid Controls Bar ─── -->
+    <div class="toolbar">
+      <div class="mode-switch" role="tablist">
+        <button class="mode-btn active" id="btn-mode-demo" data-mode="demo">
+          <span class="mode-dot demo"></span>
+          Demo Mode · Database Feeds
+        </button>
+        <button class="mode-btn" id="btn-mode-rtsp" data-mode="rtsp">
+          <span class="mode-dot rtsp"></span>
+          Live RTSP Mode · User CCTVs
+        </button>
+      </div>
+
+      <div class="toolbar-right">
+        <div class="grid-cols-group">
+          <span class="toolbar-label">Grid</span>
+          <button class="cols-btn" data-cols="2">2×2</button>
+          <button class="cols-btn" data-cols="3">3×3</button>
+          <button class="cols-btn active" data-cols="4">4×4</button>
+          <button class="cols-btn" data-cols="5">5×4</button>
+        </div>
+        <button class="btn-danger-outline" id="btn-clear-all">Clear All Feeds</button>
+      </div>
+    </div>
+
+    <!-- ─── Main Workspace ─── -->
+    <main class="workspace">
+
+      <!-- ─── Left Sidebar ─── -->
+      <aside class="sidebar">
+
+        <!-- DEMO MODE PANEL -->
+        <section class="panel" id="panel-demo">
+          <div class="panel-head">
+            <h2>Concurrent Demo Launcher</h2>
+            <span class="pill">Shared R(2+1)D-18</span>
+          </div>
+          <p class="panel-sub">
+            Launch 10–20 simultaneous looping feeds from the database to benchmark parallel GPU batch inference.
+          </p>
+
+          <div class="preset-category-row">
+            <label for="preset-category">Mix:</label>
+            <select id="preset-category" class="select-input">
+              <option value="all">Balanced (Normal / Violence / Weaponized)</option>
+              <option value="normal">Normal Only</option>
+              <option value="violence">Violence Only</option>
+              <option value="weaponized">Weaponized Only</option>
+            </select>
+          </div>
+
+          <div class="preset-grid">
+            <button class="preset-btn" data-count="4">4 Feeds</button>
+            <button class="preset-btn" data-count="8">8 Feeds</button>
+            <button class="preset-btn" data-count="12">12 Feeds</button>
+            <button class="preset-btn accent" data-count="16">16 Feeds</button>
+            <button class="preset-btn accent" data-count="20">20 Feeds</button>
+          </div>
+
+          <div class="divider"></div>
+
+          <div class="panel-head">
+            <h2>Demo Feed Library</h2>
+            <span class="pill" id="library-count">0 feeds</span>
+          </div>
+
+          <div class="library-controls">
+            <div class="cat-tabs" id="lib-cat-tabs">
+              <button class="cat-tab active" data-cat="all">All</button>
+              <button class="cat-tab" data-cat="normal">Normal</button>
+              <button class="cat-tab" data-cat="violence">Violence</button>
+              <button class="cat-tab" data-cat="weaponized">Weapon</button>
+              <button class="cat-tab" data-cat="custom">Custom</button>
+            </div>
+            <label class="btn-upload-lib" title="Add video to Demo Library">
+              + Upload Feed
+              <input type="file" id="lib-upload-input" accept="video/*" hidden>
+            </label>
+          </div>
+
+          <div class="library-list" id="library-list">
+            <div class="empty-msg">Loading database feeds…</div>
+          </div>
+        </section>
+
+        <!-- RTSP MODE PANEL -->
+        <section class="panel hidden" id="panel-rtsp">
+          <div class="panel-head">
+            <h2>Connect Live CCTV / RTSP</h2>
+            <span class="pill">Live Stream</span>
+          </div>
+          <p class="panel-sub">
+            Add any RTSP camera, HTTP MJPEG stream, or local webcam index using the same parallel inference engine.
+          </p>
+
+          <form id="rtsp-form" class="rtsp-form">
+            <div class="field">
+              <label for="rtsp-name">Camera Name</label>
+              <input type="text" id="rtsp-name" placeholder="e.g., Main Gate CAM-01" required>
+            </div>
+            <div class="field">
+              <label for="rtsp-location">Location / Zone</label>
+              <input type="text" id="rtsp-location" placeholder="e.g., Building A · Entrance">
+            </div>
+            <div class="field">
+              <label for="rtsp-source">RTSP URL / Webcam Index</label>
+              <input type="text" id="rtsp-source" placeholder="rtsp://user:pass@192.168.1.10:554/stream1 or 0" required>
+            </div>
+            <button type="submit" class="btn-primary" id="btn-connect-rtsp">
+              + Connect &amp; Start Inference
+            </button>
+          </form>
+
+          <div class="rtsp-tips">
+            <div class="tips-title">Supported Sources</div>
+            <ul>
+              <li><code>rtsp://user:pass@ip:554/h264</code> — IP / NVR CCTV</li>
+              <li><code>http://ip:port/video</code> — MJPEG / IP Webcam</li>
+              <li><code>0</code> or <code>1</code> — Local USB / Laptop Webcam</li>
+            </ul>
+          </div>
+        </section>
+
+        <!-- LIVE ALERT LOG -->
+        <section class="panel alerts-panel">
+          <div class="panel-head">
+            <h2>Live Alert Feed</h2>
+            <span class="pill danger" id="alert-log-count">0</span>
+          </div>
+          <div class="alert-log" id="alert-log">
+            <div class="empty-msg">No violence or weapon alerts detected.</div>
+          </div>
+        </section>
+
+      </aside>
+
+      <!-- ─── Right: Multi-Camera Grid ─── -->
+      <section class="grid-stage">
+        <div class="cctv-grid cols-4" id="cctv-grid">
+          <div class="grid-empty" id="grid-empty">
+            <svg width="52" height="52" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.3" opacity="0.35">
+              <rect x="2" y="3" width="8" height="7" rx="1"/>
+              <rect x="14" y="3" width="8" height="7" rx="1"/>
+              <rect x="2" y="14" width="8" height="7" rx="1"/>
+              <rect x="14" y="14" width="8" height="7" rx="1"/>
+            </svg>
+            <h3>No Active Camera Feeds</h3>
+            <p>Click <strong>12 Feeds</strong>, <strong>16 Feeds</strong>, or <strong>20 Feeds</strong> on the left to launch concurrent database inference, or switch to <strong>Live RTSP Mode</strong>.</p>
+          </div>
+        </div>
+      </section>
+
+    </main>
+  </div>
+
+  <!-- ─── Spotlight Modal ─── -->
+  <div class="modal-backdrop hidden" id="spotlight-modal">
+    <div class="modal-card">
+      <div class="modal-head">
+        <div>
+          <span class="cam-id-badge" id="spot-cam-id">CAM-01</span>
+          <strong id="spot-cam-name">Camera</strong>
+          <span class="spot-loc" id="spot-cam-loc"></span>
+        </div>
+        <button class="btn-close" id="btn-close-spotlight">×</button>
+      </div>
+      <div class="modal-body">
+        <div class="spot-video-wrap">
+          <img id="spot-img" alt="Spotlight feed">
+          <div class="spot-hud" id="spot-hud">NORMAL · 100%</div>
+        </div>
+        <div class="spot-metrics">
+          <div class="prob-row">
+            <span>Normal</span>
+            <div class="prob-track"><div class="prob-fill normal" id="spot-p-normal"></div></div>
+            <span class="mono" id="spot-v-normal">0%</span>
+          </div>
+          <div class="prob-row">
+            <span>Violence</span>
+            <div class="prob-track"><div class="prob-fill violence" id="spot-p-violence"></div></div>
+            <span class="mono" id="spot-v-violence">0%</span>
+          </div>
+          <div class="prob-row">
+            <span>Weaponized</span>
+            <div class="prob-track"><div class="prob-fill weaponized" id="spot-p-weaponized"></div></div>
+            <span class="mono" id="spot-v-weaponized">0%</span>
+          </div>
+          <div class="spot-meta mono" id="spot-meta"></div>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <script src="multi.js"></script>
+</body>
+</html>

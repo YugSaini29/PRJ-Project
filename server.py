@@ -18,7 +18,7 @@ if hasattr(sys.stderr, "reconfigure"):
 import torch
 import cv2
 import numpy as np
-from fastapi import FastAPI, UploadFile, File, HTTPException, Request, Query
+from fastapi import FastAPI, UploadFile, File, HTTPException, Request, Query, WebSocket, WebSocketDisconnect
 from fastapi.responses import HTMLResponse, FileResponse, StreamingResponse, JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
 from fastapi.middleware.cors import CORSMiddleware
@@ -31,6 +31,7 @@ sys.path.insert(0, str(BASE_DIR))
 
 from src.models.temporal_classifier import SurveillanceActionClassifier
 from src.data.transforms import get_video_transforms
+from src.stream import StreamConfig, StreamManager
 
 # --- Face recognition (optional — requires insightface + faiss-cpu) ----------
 _face_recognizer = None
@@ -704,6 +705,293 @@ async def identify_faces(request: Request):
     video_path = _resolve_video_path(video_path_str)
     result = await asyncio.to_thread(_identify_faces_sync, video_path, timestamp)
     return JSONResponse(result)
+
+
+# ═════════════════════════════════════════════════════════════════════════════
+# E1 — Multi-CCTV Parallel Inference Dashboard & APIs
+# ═════════════════════════════════════════════════════════════════════════════
+
+_stream_manager: Optional[StreamManager] = None
+_stream_manager_lock = threading.Lock()
+
+
+def _get_stream_manager() -> StreamManager:
+    global _stream_manager
+    with _stream_manager_lock:
+        if _stream_manager is None:
+            _stream_manager = StreamManager(
+                model=model,
+                device=device,
+                transform=transform,
+                model_lock=_model_lock,
+                max_batch=8,
+                batch_timeout=0.05,
+                config=StreamConfig(),
+            )
+            _stream_manager.start()
+        return _stream_manager
+
+
+def _collect_demo_library() -> list[dict]:
+    """Collect all available database + custom uploaded videos for Demo mode."""
+    feeds: list[dict] = []
+
+    if DATA_DIR.exists():
+        for category in ["Normal", "Violence", "Weaponized"]:
+            cat_dir = DATA_DIR / category
+            if not cat_dir.exists():
+                continue
+            for avi_file in sorted(cat_dir.glob("*.avi")):
+                feeds.append({
+                    "id": avi_file.stem,
+                    "filename": avi_file.name,
+                    "label": category,
+                    "category": category.lower(),
+                    "source": f"/videos/{category}/{avi_file.name}",
+                    "custom": False,
+                })
+
+    for mp4 in sorted(BASE_DIR.glob("output_*.mp4")):
+        label = "Normal" if "normal" in mp4.name.lower() else "Violence"
+        feeds.append({
+            "id": mp4.stem,
+            "filename": mp4.name,
+            "label": label,
+            "category": label.lower(),
+            "source": f"/videos/{mp4.name}",
+            "custom": False,
+        })
+
+    if UPLOADS_DIR.exists():
+        for up_file in sorted(UPLOADS_DIR.iterdir()):
+            if up_file.is_file() and up_file.suffix.lower() in (".mp4", ".avi", ".mkv", ".mov"):
+                feeds.append({
+                    "id": up_file.stem,
+                    "filename": up_file.name,
+                    "label": "Custom",
+                    "category": "custom",
+                    "source": f"/videos/uploads/{up_file.name}",
+                    "custom": True,
+                })
+
+    return feeds
+
+
+@app.get("/multi", response_class=HTMLResponse)
+async def serve_multi_dashboard():
+    multi_path = WEB_DIR / "multi.html"
+    if not multi_path.exists():
+        raise HTTPException(status_code=404, detail="multi.html not found")
+    return HTMLResponse(content=multi_path.read_text(encoding="utf-8"))
+
+
+@app.get("/multi.css")
+async def serve_multi_css():
+    return FileResponse(WEB_DIR / "multi.css", media_type="text/css")
+
+
+@app.get("/multi.js")
+async def serve_multi_js():
+    return FileResponse(WEB_DIR / "multi.js", media_type="application/javascript")
+
+
+@app.get("/api/multi/library")
+async def get_multi_library():
+    feeds = _collect_demo_library()
+    return {"feeds": feeds, "total": len(feeds)}
+
+
+@app.post("/api/multi/library/upload")
+async def upload_to_multi_library(file: UploadFile = File(...)):
+    content = await file.read()
+    digest = hashlib.md5(content).hexdigest()[:10]
+    safe_name = Path(file.filename or "feed.mp4").name.replace(" ", "_")
+    saved_name = f"{digest}_{safe_name}"
+    saved_path = UPLOADS_DIR / saved_name
+    if not saved_path.exists():
+        saved_path.write_bytes(content)
+    return {
+        "feed": {
+            "id": saved_path.stem,
+            "filename": saved_name,
+            "label": "Custom",
+            "category": "custom",
+            "source": f"/videos/uploads/{saved_name}",
+            "custom": True,
+        }
+    }
+
+
+@app.delete("/api/multi/library/{filename}")
+async def delete_from_multi_library(filename: str):
+    safe_name = Path(filename).name
+    target = (UPLOADS_DIR / safe_name).resolve()
+    try:
+        target.relative_to(UPLOADS_DIR.resolve())
+    except ValueError:
+        raise HTTPException(status_code=400, detail="Invalid filename")
+    if not target.exists():
+        raise HTTPException(status_code=404, detail="Custom feed not found in uploads")
+    target.unlink()
+    return {"deleted": safe_name}
+
+
+@app.get("/api/multi/state")
+async def get_multi_state(include_frames: bool = Query(False), mode: Optional[str] = Query(None)):
+    manager = _get_stream_manager()
+    return manager.get_snapshot(include_frames=include_frames, mode=mode)
+
+
+@app.post("/api/multi/cameras/add")
+async def add_multi_camera(request: Request):
+    body = await request.json()
+    mode = body.get("mode", "demo")
+    source_raw = str(body.get("source", "")).strip()
+    if not source_raw:
+        raise HTTPException(status_code=400, detail="Camera source is required.")
+
+    name = body.get("name") or None
+    location = body.get("location", "")
+    category = body.get("category")
+    cam_id = body.get("cam_id") or None
+
+    if mode == "demo":
+        video_path = _resolve_video_path(source_raw)
+        resolved_source = str(video_path)
+        loop = True
+        if not name:
+            name = video_path.stem
+    else:
+        # RTSP / HTTP / Webcam index / local file
+        if source_raw.isdigit():
+            resolved_source = int(source_raw)
+            loop = False
+        elif source_raw.startswith(("rtsp://", "http://", "https://", "rtsps://")):
+            resolved_source = source_raw
+            loop = False
+        else:
+            p = Path(source_raw)
+            if not p.is_absolute():
+                p = BASE_DIR / p
+            if not p.exists():
+                raise HTTPException(status_code=404, detail=f"Stream source not found: {source_raw}")
+            resolved_source = str(p)
+            loop = bool(body.get("loop", True))
+
+    manager = _get_stream_manager()
+    cam_state = manager.add_camera(
+        source=resolved_source,
+        cam_id=cam_id,
+        name=name,
+        location=location,
+        mode=mode,
+        loop=loop,
+        category=category,
+    )
+    return {"camera": cam_state}
+
+
+@app.post("/api/multi/cameras/load_preset")
+async def load_multi_preset(request: Request):
+    body = await request.json()
+    count = max(1, min(int(body.get("count", 12)), 24))
+    category = str(body.get("category", "all")).lower()
+    clear_existing = bool(body.get("clear_existing", True))
+
+    library = _collect_demo_library()
+    if not library:
+        raise HTTPException(status_code=404, detail="No videos found in demo database.")
+
+    if category != "all":
+        filtered = [f for f in library if f["category"] == category]
+        if not filtered:
+            filtered = library
+        selected = [filtered[i % len(filtered)] for i in range(count)]
+    else:
+        # Balanced round-robin across Normal, Violence, Weaponized
+        by_cat = {
+            "normal": [f for f in library if f["category"] == "normal"],
+            "violence": [f for f in library if f["category"] == "violence"],
+            "weaponized": [f for f in library if f["category"] == "weaponized"],
+        }
+        selected = []
+        cat_order = ["normal", "violence", "weaponized", "normal"]
+        cat_idx = {"normal": 0, "violence": 0, "weaponized": 0}
+        i = 0
+        while len(selected) < count:
+            c = cat_order[i % len(cat_order)]
+            pool = by_cat[c] or library
+            selected.append(pool[cat_idx[c] % len(pool)])
+            cat_idx[c] += 1
+            i += 1
+
+    manager = _get_stream_manager()
+    if clear_existing:
+        manager.clear_cameras(mode="demo")
+
+    added = []
+    for idx, feed in enumerate(selected, start=1):
+        video_path = _resolve_video_path(feed["source"])
+        state = manager.add_camera(
+            source=str(video_path),
+            name=f"{feed['label']} #{idx:02d}",
+            location=f"DB Feed · {feed['filename']}",
+            mode="demo",
+            loop=True,
+            category=feed["label"],
+        )
+        added.append(state)
+
+    return {"added": len(added), "cameras": added}
+
+
+@app.delete("/api/multi/cameras/{cam_id}")
+async def remove_multi_camera(cam_id: str):
+    manager = _get_stream_manager()
+    removed = manager.remove_camera(cam_id)
+    if not removed:
+        raise HTTPException(status_code=404, detail=f"Camera {cam_id} not found")
+    return {"removed": cam_id}
+
+
+@app.post("/api/multi/cameras/clear")
+async def clear_multi_cameras(request: Request):
+    mode = None
+    try:
+        body = await request.json()
+        mode = body.get("mode")
+    except Exception:
+        pass
+    manager = _get_stream_manager()
+    count = manager.clear_cameras(mode=mode)
+    return {"cleared": count}
+
+
+@app.websocket("/ws/multi")
+async def ws_multi_telemetry(websocket: WebSocket):
+    await websocket.accept()
+    manager = _get_stream_manager()
+    mode_filter: Optional[str] = None
+    try:
+        while True:
+            # Non-blocking check for client filter messages
+            try:
+                msg = await asyncio.wait_for(websocket.receive_json(), timeout=0.01)
+                if isinstance(msg, dict) and "mode" in msg:
+                    m = msg.get("mode")
+                    mode_filter = None if m in (None, "all") else str(m)
+            except asyncio.TimeoutError:
+                pass
+
+            snapshot = await asyncio.to_thread(
+                manager.get_snapshot, True, mode_filter
+            )
+            await websocket.send_json(snapshot)
+            await asyncio.sleep(0.12)
+    except WebSocketDisconnect:
+        pass
+    except Exception:
+        pass
 
 
 if __name__ == "__main__":
